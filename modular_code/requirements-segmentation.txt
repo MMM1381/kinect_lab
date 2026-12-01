@@ -1,0 +1,5 @@
+# Optional model environment only. Reuse an existing pytorch Conda environment;
+# do not install a second PyTorch/CUDA stack into pointcloudgen.
+torch>=2.5
+transformers>=4.57,<6
+pillow>=10

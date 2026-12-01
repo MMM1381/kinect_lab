@@ -1,0 +1,2 @@
+# Optional browser regression test. Runtime does not require Playwright.
+playwright>=1.50,<2

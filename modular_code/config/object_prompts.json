@@ -1,0 +1,85 @@
+{
+  "description": "Appearance-only Grounding DINO prompts selected from the RGB scene evaluation. Coordinates and spatial relationships are intentionally excluded.",
+  "objects": [
+    {
+      "id": "jello_red_pink",
+      "name": "red and pink Jell-O box",
+      "prompt": "pink and red dessert mix carton with a fruit picture",
+      "expected_instances": 1,
+      "box_threshold": 0.4
+    },
+    {
+      "id": "tea_bag_box",
+      "name": "red and white tea bag box",
+      "prompt": "red and white tea bag carton",
+      "expected_instances": 1,
+      "box_threshold": 0.4
+    },
+    {
+      "id": "seasoning_cylinder",
+      "name": "red and white cylindrical seasoning container",
+      "prompt": "small red and white spice container",
+      "expected_instances": 1,
+      "box_threshold": 0.4
+    },
+    {
+      "id": "marker_white_blue",
+      "name": "white and blue dry erase marker",
+      "prompt": "long thin white dry erase marker with a blue cap",
+      "expected_instances": 1,
+      "box_threshold": 0.4
+    },
+    {
+      "id": "vitamin_c_bottle",
+      "name": "orange and white vitamin C bottle",
+      "prompt": "small vitamin bottle with orange and white packaging",
+      "expected_instances": 1,
+      "box_threshold": 0.4
+    },
+    {
+      "id": "jello_blue_pair",
+      "name": "two blue Jell-O boxes",
+      "prompt": "blue Jell-O gelatin dessert mix box",
+      "expected_instances": 2,
+      "box_threshold": 0.35
+    },
+    {
+      "id": "cocoa_powder_box",
+      "name": "black and brown cocoa powder box",
+      "prompt": "black and brown cocoa powder box",
+      "expected_instances": 1,
+      "box_threshold": 0.4
+    },
+    {
+      "id": "dressing_bottle",
+      "name": "creamy dressing bottle with green cap",
+      "prompt": "creamy salad dressing bottle with a green cap",
+      "expected_instances": 1,
+      "box_threshold": 0.4
+    },
+    {
+      "id": "tuna_can",
+      "name": "white and blue tuna container",
+      "prompt": "upright white and blue tuna package with a fish illustration",
+      "expected_instances": 1,
+      "box_threshold": 0.4
+    },
+    {
+      "id": "marker_black",
+      "name": "black dry erase marker",
+      "prompt": "black dry erase marker",
+      "expected_instances": 1,
+      "box_threshold": 0.4
+    }
+  ],
+  "schema_version": 1,
+  "source_manifest": "F:\\university\\term_8\\thesis\\repo\\practical_tests\\Grasp_practical\\Grasp_Gen_Modified_Sabzejou_new_arsalan\\Grasp_Gen_Modified_Sabzejou\\experiments\\dino_prompt_eval\\production_prompts.json",
+  "defaults": {
+    "dino_model": "openmmlab-community/mm_grounding_dino_large_all",
+    "sam2_model": "facebook/sam2.1-hiera-small",
+    "text_threshold": 0.15,
+    "sam_mask_threshold": 0.0,
+    "sam_min_iou": 0.0
+  },
+  "note": "Exact production prompts and box thresholds preserved. The source provides no per-object SAM2 cutoff; default mask logit threshold 0 and no extra IoU rejection match its prompted-mask selection. expected_instances limits detections, not a guaranteed count."
+}

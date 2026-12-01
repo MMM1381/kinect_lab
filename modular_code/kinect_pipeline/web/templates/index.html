@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="lab-token" content="{{ token }}" />
+    <title>Kinect Lab</title>
+    <link
+      rel="stylesheet"
+      href="{{ url_for('static',filename='style.css') }}"
+    />
+    <script
+      defer
+      src="{{ url_for('static',filename='cloud_canvas.js') }}"
+    ></script>
+    <script
+      defer
+      src="{{ url_for('static',filename='processing_editor.js') }}"
+    ></script>
+    <script defer src="{{ url_for('static',filename='ball_box_editor.js') }}"></script>
+    <script defer src="{{ url_for('static',filename='camera_refinement.js') }}"></script>
+    <script defer src="{{ url_for('static',filename='robot_frame.js') }}"></script>
+    <script defer src="{{ url_for('static',filename='overlay_editor.js') }}"></script>
+    <script defer src="{{ url_for('static',filename='app.js') }}"></script>
+  </head>
+  <body>
+    <aside class="sidebar">
+      <a class="brand" href="#overview" data-action="nav" data-view="overview"
+        ><span class="brand-mark">⌖</span
+        ><span
+          >Kinect<span class="brand-light">Lab</span
+          ><small>POINT CLOUD WORKSPACE</small></span
+        ></a
+      >
+      <div class="workspace-switch">
+        <label for="workspace-select">WORKSPACE</label
+        ><select id="workspace-select" aria-label="Saved workspace">
+          <option value="">Choose a workspace</option></select
+        ><button class="subtle" data-action="new-workspace">
+          ＋ New workspace
+        </button>
+      </div>
+      <nav aria-label="Workspace navigation">
+        <button data-action="nav" data-view="overview">
+          <span>▦</span> Overview
+        </button>
+        <button data-action="nav" data-view="setup">
+          <span>⌗</span> Camera setup
+        </button>
+        <button data-action="nav" data-view="verify">
+          <span>◎</span> Check layout
+        </button>
+        <button data-action="nav" data-view="robot_frame">
+          <span>⊕</span> Robot frame
+        </button>
+        <div class="nav-divider"></div>
+        <button data-action="nav" data-view="scene">
+          <span>◈</span> Capture & merge
+        </button>
+        <button data-action="nav" data-view="overlays">
+          <span>⊞</span> Image overlays
+        </button>
+        <button data-action="nav" data-view="episodes">
+          <span>↳</span> Retrieval episodes
+        </button>
+        <button data-action="nav" data-view="processing">
+          <span>⚒</span> Processing
+        </button>
+        <button data-action="nav" data-view="objects">
+          <span>◇</span> Object extraction
+        </button>
+        <button data-action="nav" data-view="history">
+          <span>◷</span> History
+        </button>
+        <button data-action="nav" data-view="diagnostics">
+          <span>≋</span> Diagnostics
+        </button>
+      </nav>
+      <footer>
+        <span class="online-dot"></span> Local workspace
+        <small
+          >One camera streams at a time<br />Shared coordinates, saved between
+          visits.</small
+        >
+      </footer>
+    </aside>
+    <main>
+      <div id="demo-banner" class="demo-banner" hidden>
+        <strong>SYNTHETIC DEMO</strong
+        ><span
+          >Simulated cameras · separate data · no hardware measurements</span
+        ><label
+          >USB connected
+          <select id="demo-camera" aria-label="Synthetic USB camera">
+            <option value="">None</option>
+            <option value="all">All four connected</option>
+            <option value="1">Camera 1</option>
+            <option value="2">Camera 2</option>
+            <option value="3">Camera 3</option>
+            <option value="4">Camera 4</option>
+          </select></label
+        >
+      </div>
+      <header class="topbar">
+        <div>
+          <span class="eyebrow">LAB / </span
+          ><strong id="workspace-title">Your workspace</strong>
+        </div>
+        <div class="connection">
+          <span id="usb-dot" class="status-dot"></span
+          ><span id="usb-status">Checking USB connection…</span
+          ><button
+            class="icon-button"
+            data-action="check-usb"
+            aria-label="Refresh connected Kinect"
+            title="Check USB connection"
+          >
+            ↻
+          </button>
+        </div>
+      </header>
+      <div class="page-heading">
+        <div>
+          <div class="eyebrow" id="page-kicker">THE BIG PICTURE</div>
+          <h1 id="page-title">Camera workspace</h1>
+          <p id="page-subtitle">
+            Calibrate once. Come back to a familiar setup.
+          </p>
+        </div>
+        <div id="page-actions"></div>
+      </div>
+      <div id="content" aria-live="polite">
+        <div class="empty-state">Opening your local workspace…</div>
+      </div>
+      <section id="job-panel" class="job-panel" hidden aria-live="polite">
+        <div class="job-top">
+          <span class="spinner"></span><strong id="job-title">Working…</strong
+          ><button class="subtle" data-action="cancel-job">
+            Cancel operation
+          </button>
+        </div>
+        <div id="job-message"></div>
+      </section>
+    </main>
+    <dialog id="dialog">
+      <form id="dialog-form">
+        <header>
+          <h2 id="dialog-title"></h2>
+          <button
+            type="button"
+            class="icon-button"
+            data-action="close-dialog"
+            aria-label="Close dialog"
+          >
+            ×
+          </button>
+        </header>
+        <div id="dialog-body"></div>
+        <footer>
+          <button
+            type="button"
+            class="button secondary"
+            data-action="close-dialog"
+          >
+            Cancel</button
+          ><button class="button primary" type="submit" id="dialog-submit">
+            Continue
+          </button>
+        </footer>
+      </form>
+    </dialog>
+    <div id="toast" role="alert" hidden></div>
+    {% include 'overlays.html' %}
+  </body>
+</html>

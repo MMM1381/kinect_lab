@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kinect point cloud viewer</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#11151b;color:#e8edf5;font:14px system-ui}
+canvas{display:block;width:100vw;height:100vh;touch-action:none}
+aside{position:absolute;top:16px;left:16px;max-width:min(480px,calc(100vw - 32px));background:#202832ed;border:1px solid #465363;border-radius:10px;padding:14px}
+strong{font-size:16px}small{display:block;color:#c0ccdb;line-height:1.6;margin-top:8px}
+button,select{background:#354355;color:#fff;border:1px solid #67788c;border-radius:5px;padding:6px;margin:8px 4px 0 0}
+label{display:inline-block;margin-right:8px}input{vertical-align:middle;width:100px}
+#selection{margin-top:8px;color:#83d6ff}#error{color:#ffadad;white-space:pre-wrap}
+</style></head>
+<body><canvas id="canvas" aria-label="Interactive 3D point cloud"></canvas>
+<aside><strong>Point cloud viewer</strong><small>__LABEL__</small>
+<button id="fit">Fit / reset (F)</button><button id="colors">Geometry colors</button>
+<label>Up <select id="up"><option value="y">+Y</option><option value="z">+Z</option></select></label><br>
+<label>Point size <input id="size" type="range" min="1" max="8" value="2"></label>
+<small>Left drag: rotate · Right/middle drag or Shift + drag: pan<br>
+Wheel: zoom · Double-click a point: center on it<br>Arrow keys: pan · + / −: zoom · F: fit all points</small>
+<div id="selection"></div><div id="error" role="alert"></div></aside>
+<script>
+'use strict';
+try {
+const canvas=document.getElementById('canvas'),gl=canvas.getContext('webgl',{antialias:true});
+if(!gl)throw Error('WebGL is unavailable. Enable hardware acceleration in your browser.');
+const decode=(s,Type)=>new Type(Uint8Array.from(atob(s),c=>c.charCodeAt(0)).buffer);
+const points=decode('__POINTS__',Float32Array),colors=decode('__COLORS__',Uint8Array);
+const count=points.length/3;
+const dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0),add=(a,b)=>a.map((v,i)=>v+b[i]),
+sub=(a,b)=>a.map((v,i)=>v-b[i]),scale=(a,s)=>a.map(v=>v*s),norm=a=>scale(a,1/Math.hypot(...a)),
+cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+function multiply(a,b){const o=Array(16).fill(0);for(let c=0;c<4;c++)for(let r=0;r<4;r++)for(let k=0;k<4;k++)o[c*4+r]+=a[k*4+r]*b[c*4+k];return o;}
+function shader(type,source){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s;}
+const program=gl.createProgram();
+gl.attachShader(program,shader(gl.VERTEX_SHADER,'attribute vec3 point;attribute vec3 color;uniform mat4 matrix;uniform float size;varying vec3 rgb;void main(){gl_Position=matrix*vec4(point,1.0);gl_PointSize=size;rgb=color;}'));
+gl.attachShader(program,shader(gl.FRAGMENT_SHADER,'precision mediump float;varying vec3 rgb;void main(){if(distance(gl_PointCoord,vec2(0.5))>0.5)discard;gl_FragColor=vec4(rgb,1.0);}'));
+gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);
+function buffer(name,array,type){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,array,gl.STATIC_DRAW);const p=gl.getAttribLocation(program,name);gl.enableVertexAttribArray(p);gl.vertexAttribPointer(p,3,type,type===gl.UNSIGNED_BYTE,0,0);return b;}
+buffer('point',points,gl.FLOAT);const colorBuffer=buffer('color',colors,gl.UNSIGNED_BYTE);
+const matrixLocation=gl.getUniformLocation(program,'matrix'),sizeLocation=gl.getUniformLocation(program,'size');
+let low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity];
+for(let i=0;i<points.length;i++) {const j=i%3;low[j]=Math.min(low[j],points[i]);high[j]=Math.max(high[j],points[i]);}
+const center=scale(add(low,high),.5),radius=Math.max(Math.hypot(...sub(high,low))/2,.001);
+let target=center.slice(),distance=radius*2.8,yaw=0,pitch=0,last=null,matrix,gray=false;
+const upControl=document.getElementById('up');upControl.value='__UP_AXIS__';
+function basis(){
+ const up=upControl.value==='y'?[0,1,0]:[0,0,1],base=upControl.value==='y'?[0,0,-1]:[0,-1,0];
+ const horizontal=add(scale(base,Math.cos(yaw)),scale(cross(up,base),Math.sin(yaw)));
+ const offset=add(scale(horizontal,Math.cos(pitch)),scale(up,Math.sin(pitch)));
+ const eye=add(target,scale(offset,distance)),forward=scale(offset,-1),right=norm(cross(forward,up)),screenUp=cross(right,forward);
+ return {eye,forward,right,screenUp};
+}
+function draw(){
+ const ratio=Math.min(devicePixelRatio||1,2),w=Math.round(canvas.clientWidth*ratio),h=Math.round(canvas.clientHeight*ratio);
+ if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+ gl.viewport(0,0,w,h);gl.enable(gl.DEPTH_TEST);gl.clearColor(.045,.06,.08,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ const {eye,forward:f,right:r,screenUp:u}=basis();
+ const view=[r[0],u[0],-f[0],0,r[1],u[1],-f[1],0,r[2],u[2],-f[2],0,-dot(r,eye),-dot(u,eye),dot(f,eye),1];
+ const n=Math.max(radius*.0001,distance*.0001,1e-5),far=Math.max(distance+Math.hypot(...sub(target,center))+radius*4,n*100),t=1/Math.tan(Math.PI/6),aspect=w/h;
+ const projection=[t/aspect,0,0,0,0,t,0,0,0,0,(far+n)/(n-far),-1,0,0,2*far*n/(n-far),0];
+ matrix=multiply(projection,view);gl.uniformMatrix4fv(matrixLocation,false,new Float32Array(matrix));
+ gl.uniform1f(sizeLocation,Number(document.getElementById('size').value)*ratio);gl.drawArrays(gl.POINTS,0,count);
+}
+function fit(){target=center.slice();yaw=0;pitch=upControl.value==='z'?.3:0;const aspect=canvas.clientWidth/canvas.clientHeight;distance=radius/Math.sin(Math.atan(Math.tan(Math.PI/6)*Math.min(1,aspect)))*1.1;document.getElementById('selection').textContent='';draw();}
+function zoom(delta){distance=Math.min(radius*100,Math.max(radius*.001,distance*Math.exp(delta)));draw();}
+function pan(dx,dy){const b=basis(),s=2*distance*Math.tan(Math.PI/6)/canvas.clientHeight;target=add(target,add(scale(b.right,-dx*s),scale(b.screenUp,dy*s)));draw();}
+canvas.addEventListener('pointerdown',e=>{last={id:e.pointerId,x:e.clientX,y:e.clientY};canvas.setPointerCapture(e.pointerId);});
+canvas.addEventListener('pointermove',e=>{if(!last||last.id!==e.pointerId)return;const dx=e.clientX-last.x,dy=e.clientY-last.y;last.x=e.clientX;last.y=e.clientY;if(e.shiftKey||(e.buttons&6))pan(dx,dy);else{yaw-=dx*.006;pitch=Math.max(-1.5,Math.min(1.5,pitch+dy*.006));draw();}});
+for(const type of ['pointerup','pointercancel','lostpointercapture'])canvas.addEventListener(type,()=>last=null);
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+canvas.addEventListener('wheel',e=>{e.preventDefault();zoom(Math.max(-1,Math.min(1,e.deltaY*(e.deltaMode===1?.03:e.deltaMode===2?.3:.001))));},{passive:false});
+canvas.addEventListener('dblclick',e=>{
+ const rect=canvas.getBoundingClientRect(),mx=e.clientX-rect.left,my=e.clientY-rect.top;let best=null,bestZ=Infinity;
+ for(let i=0;i<count;i++){
+  const x=points[i*3],y=points[i*3+1],z=points[i*3+2],w=matrix[3]*x+matrix[7]*y+matrix[11]*z+matrix[15];if(w<=0)continue;
+  const px=(matrix[0]*x+matrix[4]*y+matrix[8]*z+matrix[12])/w,py=(matrix[1]*x+matrix[5]*y+matrix[9]*z+matrix[13])/w,pz=(matrix[2]*x+matrix[6]*y+matrix[10]*z+matrix[14])/w;
+  if(Math.abs(px)>1||Math.abs(py)>1||Math.abs(pz)>1)continue;
+  const d=Math.hypot((px+1)*rect.width/2-mx,(1-py)*rect.height/2-my);
+  if(d<12&&pz<bestZ){best=[x,y,z];bestZ=pz;}
+ }
+ if(best){target=best;document.getElementById('selection').textContent='Selected XYZ: '+best.map(v=>v.toFixed(5)).join(', ');draw();}
+});
+document.getElementById('fit').onclick=fit;upControl.onchange=fit;document.getElementById('size').oninput=draw;
+document.getElementById('colors').onclick=e=>{gray=!gray;gl.bindBuffer(gl.ARRAY_BUFFER,colorBuffer);gl.bufferData(gl.ARRAY_BUFFER,gray?new Uint8Array(colors.length).fill(195):colors,gl.STATIC_DRAW);e.target.textContent=gray?'RGB colors':'Geometry colors';draw();};
+window.addEventListener('keydown',e=>{if(['INPUT','SELECT','BUTTON'].includes(e.target.tagName))return;const actions={ArrowLeft:()=>pan(-30,0),ArrowRight:()=>pan(30,0),ArrowUp:()=>pan(0,-30),ArrowDown:()=>pan(0,30),'+':()=>zoom(-.12),'=':()=>zoom(-.12),'-':()=>zoom(.12),f:fit,F:fit};if(actions[e.key]){e.preventDefault();actions[e.key]();}});
+window.addEventListener('resize',draw);fit();
+}catch(error){document.getElementById('error').textContent=error.message;console.error(error);}
+</script></body></html>

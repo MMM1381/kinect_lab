@@ -1,0 +1,88 @@
+<template id="overlay-editor-template">
+  <div class="overlay-toolbar">
+    <label class="field">
+      Saved capture
+      <select data-overlay="capture"></select>
+    </label>
+    <div class="actions overlay-navigation">
+      <button type="button" class="button secondary small" data-overlay="previous" aria-label="Previous camera">←</button>
+      <label class="field">
+        Camera view
+        <select data-overlay="view"></select>
+      </label>
+      <button type="button" class="button secondary small" data-overlay="next" aria-label="Next camera">→</button>
+    </div>
+  </div>
+  <details class="mt" data-overlay="export-options">
+    <summary>Save views for agentic reconstruction</summary>
+    <p class="muted mt">Use front, left, right and back for the four agentic views. View filenames are saved for this workspace.</p>
+    <div class="form-grid" data-overlay="export-names"></div>
+    <label class="field">Episode folder in ZIP <input data-overlay="export-folder" type="text" maxlength="64"></label>
+    <div class="actions mt">
+      <button type="button" class="button primary small" data-overlay="save-all">Save</button>
+      <button type="button" class="button secondary small" data-overlay="save-as">Save As…</button>
+    </div>
+    <p class="muted mt">Save downloads a ZIP. Save As writes the PNGs directly into a folder you choose.</p>
+  </details>
+  <fieldset class="overlay-tools" data-overlay="tools" disabled>
+    <div class="overlay-toolbar">
+      <label class="field">
+        ID count
+        <input type="number" data-overlay="count" min="0" max="99">
+      </label>
+      <button type="button" class="button secondary small" data-overlay="apply" title="Add missing IDs from 1 to the count">Apply</button>
+      <label class="field">
+        Add ID
+        <input type="number" data-overlay="single-id" min="0" max="999">
+      </label>
+      <button type="button" class="button secondary small" data-overlay="insert">Insert</button>
+      <div class="actions">
+        <button type="button" class="button secondary small" data-overlay="undo" title="Ctrl+Z">Undo</button>
+        <button type="button" class="button secondary small" data-overlay="redo" title="Ctrl+Y or Ctrl+Shift+Z">Redo</button>
+      </div>
+      <button type="button" class="button primary small" data-overlay="save">Save Render</button>
+      <a class="button secondary small" data-overlay="download" hidden>Download PNG</a>
+    </div>
+    <div class="actions mt">
+      <span class="muted">Chevrons</span>
+      <button type="button" class="button secondary small chevron-toggle" data-dir="right">Right</button>
+      <button type="button" class="button secondary small chevron-toggle" data-dir="left">Left</button>
+      <button type="button" class="button secondary small chevron-toggle" data-dir="front">Front</button>
+      <button type="button" class="button secondary small chevron-toggle" data-dir="back">Back</button>
+    </div>
+    <div class="actions mt">
+      <button type="button" class="button secondary small" data-overlay="draw-boxes" aria-pressed="false">Draw boxes</button>
+      <button type="button" class="button secondary small" data-overlay="segment">Generate SAM masks</button>
+      <button type="button" class="button primary small" data-overlay="save-masks">Save ID masks</button>
+      <label class="check-field"><input type="checkbox" data-overlay="show-masks" checked><span>Show masks</span></label>
+    </div>
+    <p class="muted mt" data-overlay="mask-summary"></p>
+    <div class="actions" data-overlay="boxes"></div>
+    <div class="actions" data-overlay="saved-masks"></div>
+    <div class="overlay-toolbar mt">
+      <button type="button" class="button secondary small" data-overlay="draw-crop" aria-pressed="false">Draw export crop</button>
+      <button type="button" class="button secondary small" data-overlay="clear-crop">Clear crop</button>
+      <button type="button" class="button secondary small" data-overlay="use-crop" hidden>Use saved crop</button>
+      <label class="field">PNG export scale
+        <select data-overlay="export-scale">
+          <option value="1">1×</option>
+          <option value="2">2×</option>
+          <option value="3">3×</option>
+          <option value="4">4×</option>
+        </select>
+      </label>
+    </div>
+    <p class="muted mt" data-overlay="crop-summary"></p>
+  </fieldset>
+  <p class="muted mt">Reuse object IDs across camera views. Drag markers to move them, or select a marker and press Delete. Drag the yellow circle to aim the chevrons.</p>
+  <p class="muted mt" data-overlay="status" role="status"></p>
+  <div class="overlay-stage-wrap">
+    <div class="overlay-stage" data-overlay="stage" hidden>
+      <img data-overlay="photo" alt="" draggable="false">
+      <img data-overlay="mask-preview" class="overlay-mask-preview" alt="" hidden>
+      <div class="overlay-marker-layer" data-overlay="markers"></div>
+      <div class="overlay-box-layer" data-overlay="box-layer"></div>
+    </div>
+  </div>
+  <canvas data-overlay="canvas" hidden></canvas>
+</template>

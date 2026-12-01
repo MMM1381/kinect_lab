@@ -1,0 +1,6 @@
+build/
+data/
+__pycache__/
+*.egg-info/
+config/camera_profiles.json
+config/camera_profiles.json.*.tmp

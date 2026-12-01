@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "units": "meters",
+  "robot_frame": "robot_base",
+  "spacing_m": [0.057, 0.057],
+  "notes": "Guided workflow defaults only. Measure the actual center spacing and enter current robot coordinates during setup. Each measured single-grid or two-sheet target is saved in its session's placements directory."
+}
