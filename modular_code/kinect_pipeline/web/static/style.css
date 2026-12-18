@@ -666,6 +666,13 @@ main {
   align-items: center;
   flex-wrap: wrap;
 }
+.auto-capture-controls .check-field {
+  margin: 0;
+  align-items: center;
+}
+.auto-capture-controls .check-field input {
+  margin-top: 0;
+}
 .overview-layout {
   display: grid;
   grid-template-columns: minmax(550px, 1fr) 286px;
@@ -1036,6 +1043,17 @@ main {
   background: #fff;
   border-color: #cfdcc6;
   color: #355d36;
+}
+.step-button:disabled {
+  cursor: default;
+}
+.step-button.failed {
+  background: #fff1ee;
+  border-color: #ebd0c9;
+  color: #a85c4d;
+}
+.step-button.failed > span:first-child {
+  background: #f0d5cf;
 }
 .step-button > span:first-child {
   display: grid;

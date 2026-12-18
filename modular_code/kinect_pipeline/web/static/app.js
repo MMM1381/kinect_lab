@@ -53,6 +53,20 @@ let selectionBusy = false,
   overlayEditor = null,
   cameraRefinementPanel = null,
   robotFramePanel = null;
+// Sequential one-camera-at-a-time scene capture (Capture & merge page).
+const AUTO_CAPTURE_SETTLE_MS = 350;
+let autoSaveScene = true;
+const autoCapture = {
+  running: false,
+  cancel: false,
+  recaptureAll: false,
+  queue: [],
+  index: 0,
+  total: 0,
+  current: null,
+  error: null,
+  message: "",
+};
 const info = {
   overview: [
     "THE BIG PICTURE",
@@ -319,8 +333,9 @@ function sensorOptions(id, kind = null, settings = false) {
   );
   return options(rows, sameType ? c.sensor_id || "" : "");
 }
-function sensorPicker(id) {
-  const c = camera(id);
+function sensorPicker(id, locked = false) {
+  const c = camera(id),
+    busy = S.busy || locked;
   if (S.data.demo && S.devices.length < 2 && !c.sensor_id) return "";
   if (c.sensor_id) {
     const assigned = S.devices.find((d) => d.sensor_id === c.sensor_id);
@@ -328,7 +343,7 @@ function sensorPicker(id) {
       assigned?.sensor_type &&
       assigned.sensor_type !== (c.sensor_type || "kinect_v1");
     const unavailable = !assigned || mismatch;
-    return `<div class="sensor-assignment"><small class="muted">Sensor: <code>${esc(c.sensor_id)}</code></small>${unavailable ? `<div class="notice mt" role="status">${mismatch ? "Capture is disabled: this sensor’s type does not match the camera slot." : "Capture is disabled: the assigned Kinect is not detected. Check its USB and power connections, then rescan."}<div class="actions mt">${button("Rescan USB", "check-usb", "secondary small", "", S.busy)}${button("Camera settings", "camera-details", "secondary small", `data-camera="${esc(id)}"`, S.busy)}</div></div>` : ""}</div>`;
+    return `<div class="sensor-assignment"><div class="actions"><small class="muted">Sensor: <code>${esc(c.sensor_id)}</code></small>${button("Switch sensor", "unbind-sensor", "secondary small", `data-camera="${esc(id)}"`, busy)}</div>${unavailable ? `<div class="notice mt" role="status">${mismatch ? "Capture is disabled: this sensor’s type does not match the camera slot." : "Capture is disabled: the assigned Kinect is not detected. Check its USB and power connections, then rescan."}<div class="actions mt">${button("Rescan USB", "check-usb", "secondary small", "", busy)}${button("Camera settings", "camera-details", "secondary small", `data-camera="${esc(id)}"`, busy)}</div></div>` : ""}</div>`;
   }
   const available = availableSensors(id);
   const compatible = S.devices.filter(
@@ -347,7 +362,7 @@ function sensorPicker(id) {
         : assignedElsewhere.length
           ? "Capture is disabled: matching connected sensors are assigned to other slots. Free an assignment in Camera settings, or start a new shared frame to reset all assignments."
           : "Capture is disabled: no matching sensor is detected. Check its USB and power connections and the slot’s sensor type.";
-  return `<div class="sensor-assignment">${field("Connected sensor", `<select data-sensor-camera="${esc(id)}" ${S.busy ? "disabled" : ""}>${sensorOptions(id)}</select>`, explanation)}${!available.length ? button("Rescan USB", "check-usb", "secondary small", "", S.busy) : ""}</div>`;
+  return `<div class="sensor-assignment">${field("Connected sensor", `<select data-sensor-camera="${esc(id)}" ${busy ? "disabled" : ""}>${sensorOptions(id)}</select>`, explanation)}${!available.length ? button("Rescan USB", "check-usb", "secondary small", "", busy) : ""}</div>`;
 }
 
 function renderShell() {
@@ -358,7 +373,9 @@ function renderShell() {
       S.data.workspaces.map((w) => [w.id, w.name]),
       S.wid,
     );
-  $("#workspace-select").disabled = S.busy;
+  $("#workspace-select").disabled = S.busy || autoCapture.running;
+  const deleteBtn = document.querySelector('[data-action="delete-workspace"]');
+  if (deleteBtn) deleteBtn.disabled = !ws() || S.busy || autoCapture.running;
   $("#workspace-title").textContent = ws()?.name || "Your workspace";
   $("#demo-banner").hidden = !S.data.demo;
   const title = info[S.view] || info.overview;
@@ -367,7 +384,10 @@ function renderShell() {
   $("#page-subtitle").textContent = title[2];
   document
     .querySelectorAll("nav button")
-    .forEach((b) => b.classList.toggle("active", b.dataset.view === S.view));
+    .forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === S.view);
+      b.disabled = autoCapture.running;
+    });
   $("#page-actions").innerHTML =
     ws() && S.view === "overview"
       ? button("＋ New capture", "new-scene", "primary", "", S.busy)
@@ -653,7 +673,7 @@ function gridPage(kind) {
   const reference =
     r.kind === "recalibrate" && r.reference_camera_id === S.camera;
   const allDone = r.camera_ids.every((c) => stepDone(r, c));
-  return `<div class="task-layout"><aside class="task-steps"><div class="eyebrow">${r.kind === "recalibrate" ? "REFERENCE → MOVED CAMERA" : r.kind === "verify" ? "LAYOUT CHECK" : "INITIAL SETUP"}</div><p>Keep the grid in the same place through this entire round.</p>${r.camera_ids.map((id) => `<button class="step-button ${id === S.camera ? "active" : ""}" data-action="grid-camera" data-camera="${id}"><span>${stepDone(r, id) ? "✓" : id}</span><span><strong>${esc(camera(id).name)}</strong><small>${r.reference_camera_id === id ? "Stationary reference" : stepDone(r, id) ? "Saved" : connected(id) ? "USB connected" : "Connect when prompted"}</small></span></button>`).join("")}<div class="numbering">${Array.from({ length: 9 }, (_, i) => `<span>${i}</span>`).join("")}</div><p>Columns: +X<br>Rows: +Y<br>Square 0: physical origin</p>${button("Leave grid round", "close-round", "secondary small", "", S.busy)}</aside><section class="panel"><div class="section-line"><h2>${esc(camera(S.camera).name)} ${reference ? badge("Reference", "good") : ""}</h2>${badge(connected(S.camera) ? "USB connected" : "Connect this Kinect", connected(S.camera) ? "good" : "warn")}</div><p class="muted mb">${reference ? "Capture the stationary reference first. Its saved calibration will locate this grid in shared coordinates." : "Select this camera’s sensor. Capture, label the physical squares, and review the result."}</p>${sensorPicker(S.camera)}${capture ? selectionPanel(capture, "grid") : `<div class="empty-state"><h2>Ready for a grid capture</h2><p>Connect ${esc(camera(S.camera).name)} by USB. All other cameras can remain powered.</p></div>`}<div class="actions mt">${button(capture ? "Capture again" : "Capture grid", "capture-grid", "secondary", "", S.busy || !connected(S.camera))}${capture ? button(reference ? "Save reference observation" : r.kind === "verify" ? "Save grid observation" : "Validate calibration", "observe-grid", "primary", "", S.busy || S.points.length !== ws().shared_frame.sheet_count * 9) : ""}</div>${profile ? calibrationResult(profile) : observationId ? `<div class="notice info mt">${reference ? "Reference observation saved. Select the moved camera for the next capture." : "Grid observation saved."} ${button("Next camera", "next-grid-camera", "secondary small", "", S.busy)}</div>` : ""}${allDone ? `<div class="notice info mt">All selected cameras have completed this round. ${button(r.kind === "verify" ? "Compare camera layout" : "Finish camera setup", r.kind === "verify" ? "verify-layout" : "close-round", "primary small", "", S.busy)}</div>` : ""}</section></div>`;
+  return `<div class="task-layout"><aside class="task-steps"><div class="eyebrow">${r.kind === "recalibrate" ? "REFERENCE → MOVED CAMERA" : r.kind === "verify" ? "LAYOUT CHECK" : "INITIAL SETUP"}</div><p>Keep the grid in the same place through this entire round.</p>${r.camera_ids.map((id) => `<button class="step-button ${id === S.camera ? "active" : ""}" data-action="grid-camera" data-camera="${id}"><span>${stepDone(r, id) ? "✓" : id}</span><span><strong>${esc(camera(id).name)}</strong><small>${r.reference_camera_id === id ? "Stationary reference" : stepDone(r, id) ? "Saved" : connected(id) ? "USB connected" : "Connect when prompted"}</small></span></button>`).join("")}<div class="numbering">${Array.from({ length: 9 }, (_, i) => `<span>${i}</span>`).join("")}</div><p>Columns: +X<br>Rows: +Y<br>Square 0: physical origin</p>${button("Leave grid round", "close-round", "secondary small", "", S.busy)}</aside><section class="panel"><div class="section-line"><h2>${esc(camera(S.camera).name)} ${reference ? badge("Reference", "good") : ""}</h2>${badge(connected(S.camera) ? "USB connected" : "Connect this Kinect", connected(S.camera) ? "good" : "warn")}</div><p class="muted mb">${reference ? "Capture the stationary reference first. Its saved calibration will locate this grid in shared coordinates." : "Select this camera’s sensor. Capture, label the physical squares, and review the result."}</p>${sensorPicker(S.camera)}${capture ? selectionPanel(capture, "grid") : `<div class="empty-state"><h2>Ready for a grid capture</h2><p>Connect ${esc(camera(S.camera).name)} by USB. All other cameras can remain powered.</p></div>`}<div class="actions mt">${button(capture ? "Capture again" : "Capture grid", "capture-grid", "secondary", "", S.busy || !connected(S.camera))}${capture ? button(reference ? "Save reference observation" : r.kind === "verify" ? "Save grid observation" : "Validate calibration", "observe-grid", "primary", "", S.busy || S.points.length !== ws().shared_frame.sheet_count * 9) : ""}${capture ? button("Delete capture", "delete-capture", "secondary small", `data-camera="${esc(S.camera)}" data-round-id="${esc(r.id)}"`, S.busy) : ""}${capture ? button("Delete & switch camera", "switch-capture-camera", "secondary small", `data-camera="${esc(S.camera)}" data-round-id="${esc(r.id)}"`, S.busy) : ""}</div>${profile ? calibrationResult(profile) : observationId ? `<div class="notice info mt">${reference ? "Reference observation saved. Select the moved camera for the next capture." : "Grid observation saved."} ${button("Next camera", "next-grid-camera", "secondary small", "", S.busy)}</div>` : ""}${allDone ? `<div class="notice info mt">All selected cameras have completed this round. ${button(r.kind === "verify" ? "Compare camera layout" : "Finish camera setup", r.kind === "verify" ? "verify-layout" : "close-round", "primary small", "", S.busy)}</div>` : ""}</section></div>`;
 }
 function selectionPanel(capture, mode) {
   S.selectionMode = mode;
@@ -695,7 +715,8 @@ function scenePage() {
     S.data.sensor_types?.find((t) => t.id === camera(S.camera).sensor_type)
       ?.color_size || [640, 480];
   const complete = scene.status === "complete",
-    captured = scene.captures[S.camera] ? cap(scene.captures[S.camera]) : null;
+    captured = scene.captures[S.camera] ? cap(scene.captures[S.camera]) : null,
+    locked = S.busy || autoCapture.running;
   let result =
     S.resultKind === "export"
       ? list("exports").find(
@@ -703,10 +724,14 @@ function scenePage() {
         )
       : null;
   result = result || scene;
-  return `<div class="section-line"><div class="actions"><h2>${esc(scene.name)}</h2>${badge(complete ? "Saved scene" : "Collecting views", complete ? "good" : "warn")}</div><div class="actions"><select id="scene-select" aria-label="Capture session">${options(
+  return `<div class="section-line"><div class="actions"><h2>${esc(scene.name)}</h2>${badge(complete ? "Saved scene" : "Collecting views", complete ? "good" : "warn")}</div><div class="actions"><select id="scene-select" aria-label="Capture session" ${autoCapture.running ? "disabled" : ""}>${options(
     list("scenes").map((s) => [s.id, s.name + " · " + date(s.created_at)]),
     scene.id,
-  )}</select>${button("New scene", "new-scene", "secondary small", "", S.busy)}</div></div><div class="task-layout"><aside class="task-steps"><div class="eyebrow">SCENE VIEWS</div><p>${Object.keys(scene.captures).length} / ${scene.camera_ids.length} captured</p>${scene.camera_ids.map((id) => `<button class="step-button ${id === S.camera ? "active" : ""}" data-action="scene-camera" data-camera="${id}"><span>${scene.captures[id] ? "✓" : id}</span><span><strong>${esc(camera(id).name)}</strong><small>${scene.captures[id] ? "Capture saved" : connected(id) ? "USB connected" : "Connect this camera"}</small></span></button>`).join("")}<div class="soft-note">Use these same scene objects and camera mountings for every view.</div></aside><section class="panel">${
+  )}</select>${button("New scene", "new-scene", "secondary small", "", locked)}</div></div><div class="task-layout"><aside class="task-steps"><div class="eyebrow">SCENE VIEWS</div><p>${Object.keys(scene.captures).length} / ${scene.camera_ids.length} captured</p>${scene.camera_ids.map((id) => {
+    const failed = autoCaptureFailed(id, scene),
+      capturing = autoCapture.running && autoCapture.current === id && !scene.captures[id];
+    return `<button class="step-button ${id === S.camera ? "active" : ""} ${failed ? "failed" : ""}" data-action="scene-camera" data-camera="${id}" ${autoCapture.running ? "disabled" : ""}><span>${failed ? "!" : scene.captures[id] ? "✓" : id}</span><span><strong>${esc(camera(id).name)}</strong><small>${failed ? "Capture failed · retry this view" : capturing ? "Capturing now…" : scene.captures[id] ? "Capture saved" : connected(id) ? "USB connected" : "Connect this camera"}</small></span></button>`;
+  }).join("")}<div class="soft-note">Use these same scene objects and camera mountings for every view.</div></aside><section class="panel">${
     complete
       ? `<div class="image-toolbar"><h2>${S.resultKind === "export" && result !== scene ? "Robot coordinates" : "Shared coordinates"}</h2>${badge(scene.synthetic ? "Synthetic scene" : scene.scene_kind === "raw" ? "Raw · no filters" : scene.scene_kind === "processed" ? "Processed revision" : scene.strict ? "Strict checks" : "Preliminary export", scene.synthetic || !scene.strict ? "warn" : "good")}</div><iframe class="scene-viewer" src="${result === scene ? sharedOutput(scene, 'viewer') : artifact(result.viewer)}" title="Interactive point cloud" sandbox="allow-scripts allow-downloads"></iframe><div class="actions">${button("Shared view", "show-shared", "secondary small")}${button("Export robot coordinates", "export-robot", "primary small", "", S.busy || !ws().robot_current)}${list("exports").find((e) => e.scene_id === scene.id) ? button("Latest robot view", "show-robot", "secondary small") : ""}${downloads(result)}${scene.raw_schema_version === 1 ? button("Process point cloud", "process-scene", "primary small", "", S.busy) : button("Reprocess…", "reprocess", "secondary small", "", S.busy)}</div><div class="soft-note">${S.resultKind === "export" && result !== scene ? "Robot output is a separate transformed copy. Shared-coordinate originals are preserved." : "These points use the saved shared camera frame. Use the ten-point Robot frame workflow to export these shared points in robot coordinates."}</div><details><summary>RGB pixel coordinate lookup</summary><div class="form-grid">${field(
           "Source camera",
@@ -715,7 +740,7 @@ function scenePage() {
             S.camera,
           )}</select>`,
         )}${field("RGB pixel (u, v)", `<div class="inline-unit"><input id="pixel-u" type="number" min="0" max="${pixelSize[0] - 1}" value="${Math.floor(pixelSize[0] / 2)}"><input id="pixel-v" type="number" min="0" max="${pixelSize[1] - 1}" value="${Math.floor(pixelSize[1] / 2)}"></div>`)}</div>${button("Look up XYZ", "pixel", "secondary small")}<p class="muted mt" id="pixel-output">Returns an accepted source-view point, or reports missing depth.</p></details>`
-      : `<h2>${esc(camera(S.camera).name)}</h2>${sensorPicker(S.camera)}<p class="muted mt mb">${captured ? "This view is saved. Select the next camera, keeping the scene fixed." : "Select this camera’s sensor and keep the scene unchanged."}</p>${captured ? `<img class="mask-overlay" src="${captured.image}" alt="Captured scene">` : '<div class="empty-state">A saved capture will appear here.</div>'}<div class="actions mt">${button(captured ? "Retake this view" : "Capture this view", "capture-scene", "primary", "", S.busy || !connected(S.camera))}${button("Next camera", "next-scene-camera", "secondary", "", S.busy)}${button(scene.raw_schema_version === 1 ? "Save raw scene" : "Merge captured views (legacy)", "merge-scene", "primary", "", S.busy || Object.keys(scene.captures).length !== scene.camera_ids.length)}</div>`
+      : autoCaptureNotice(scene) + `<h2>${esc(camera(S.camera).name)}</h2>${sensorPicker(S.camera, autoCapture.running)}<p class="muted mt mb">${captured ? "This view is saved. Select the next camera, keeping the scene fixed." : "Select this camera’s sensor and keep the scene unchanged."}</p>${captured ? `<img class="mask-overlay" src="${captured.image}" alt="Captured scene">` : '<div class="empty-state">A saved capture will appear here.</div>'}<div class="actions mt">${button(captured ? "Retake this view" : "Capture this view", "capture-scene", "primary", "", locked || !connected(S.camera))}${captured ? button("Delete capture", "delete-capture", "secondary small", `data-camera="${esc(S.camera)}" data-scene-id="${esc(scene.id)}"`, locked) : ""}${captured ? button("Delete & switch camera", "switch-capture-camera", "secondary small", `data-camera="${esc(S.camera)}" data-scene-id="${esc(scene.id)}"`, locked) : ""}${button("Next camera", "next-scene-camera", "secondary", "", locked)}${button(scene.raw_schema_version === 1 ? "Save raw scene" : "Merge captured views (legacy)", "merge-scene", "primary", "", locked || Object.keys(scene.captures).length !== scene.camera_ids.length)}</div>${autoCaptureControls(locked)}`
   }</section></div>`;
 }
 function downloads(result) {
@@ -769,25 +794,26 @@ function objectsPage() {
   const result = list("extractions").find((e) => e.review_id === review?.id),
     view = review?.views[S.maskIndex];
   if (view) S.selectionMode = "box";
-  return `${!S.data.models_available ? '<div class="notice">Optional segmentation packages are not installed. Core capture and calibration are ready. Install requirements-segmentation.txt to generate masks; previously reviewed masks can still be exported.</div>' : ""}<div class="two-column"><section class="panel"><h2>Choose a saved scene and object</h2>${field(
+  const seg = S.data.segmentation || {},
+    segNotice = !S.data.models_available
+      ? `<div class="notice">${esc(seg.message || "Optional segmentation packages are not installed. Core capture and calibration are ready. Install requirements-segmentation.txt to generate masks; previously reviewed masks can still be exported.")}</div>`
+      : "";
+  return `${segNotice}<div class="two-column"><section class="panel"><h2>Choose a saved scene and object</h2>${field(
     "Scene",
     `<select id="object-scene">${options(
       scenes.map((s) => [s.id, s.name]),
       S.sceneId,
     )}</select>`,
   )}${field(
-    "Object catalog",
-    `<select id="object-id">${options(
-      S.data.objects.map((o) => [o.id, o.name]),
-      review?.object_id,
-    )}</select>`,
-  )}<div class="form-grid">${field("Model device", '<select id="object-device"><option value="cpu">CPU</option><option value="auto">Automatic</option><option value="cuda">CUDA</option></select>')}${field("Seed inset (RGB pixels)", '<input id="object-inset" type="number" min="0" value="1">')}</div>${check("object-download", "Allow downloading missing model weights. Otherwise use the local model cache.")}${button("Generate masks for review", "prepare-masks", "primary", "", S.busy || !scenes.length || !S.data.models_available)}<details><summary>Reuse an existing mask review</summary><select id="review-select">${options(
+    "Object prompt",
+    `<input id="object-prompt" list="object-suggestions" placeholder="e.g. red toy car, blue mug" autocomplete="off" value="${esc(review?.spec?.name || "")}"><datalist id="object-suggestions">${S.data.objects.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</datalist>`,
+  )}${field("Seed inset (RGB pixels)", '<input id="object-inset" type="number" min="0" value="1">')}${button("Generate masks", "prepare-masks", "primary", "", S.busy || !scenes.length || !S.data.models_available)}<p class="muted mt">Type any free-text object description; catalog entries are suggestions only.</p><details><summary>Reuse an existing mask review</summary><select id="review-select">${options(
     list("mask_reviews").map((r) => [
       r.id,
       r.spec.name + " · " + date(r.created_at),
     ]),
     S.reviewId,
-  )}</select></details>${result ? `<div class="soft-note">Object export: ${esc(result.status)}<br>Points are an exact subset of the selected source scene.</div><div class="actions mt">${downloads(result)}${result.cloud ? button("Export object to robot", "export-object", "secondary small", `data-id="${result.id}"`, S.busy || !ws().robot_current) : ""}</div>${list("object_exports").find((e) => e.extraction_id === result.id) ? downloads(list("object_exports").find((e) => e.extraction_id === result.id)) : ""}${result.viewer ? `<iframe class="scene-viewer" src="${artifact(result.viewer)}" title="Extracted object" sandbox="allow-scripts allow-downloads"></iframe>` : ""}` : ""}</section><section class="panel"><h2>Review every source view</h2>${view ? `<p class="muted mt mb">${esc(review.spec.name)} · ${view.mask_pixels.toLocaleString()} mask pixels</p><div class="mask-thumbs">${review.views.map((v) => `<button class="${v.index === S.maskIndex ? "active" : ""}" data-action="mask-view" data-index="${v.index}">${esc(v.camera)} ${v.status === "pending" ? "" : v.status === "accepted" ? "✓" : "—"}</button>`).join("")}</div><div class="image-stage"><canvas id="selection-canvas" width="${(view.rgb_size || [640, 480])[0]}" height="${(view.rgb_size || [640, 480])[1]}" data-native-width="${(view.rgb_size || [640, 480])[0]}" data-native-height="${(view.rgb_size || [640, 480])[1]}" data-image="${artifact(view.overlay)}?v=${Date.now()}" aria-label="Draw corrected object box"></canvas></div><p class="muted mt">Drag a box to rerun prompted segmentation for this view.</p><div class="actions mt">${button("Accept mask", "accept-mask", "primary", "", S.busy)}${button("Skip this view", "skip-mask", "secondary", "", S.busy)}</div><div class="form-grid">${field("Optional expansion radius (cm)", '<input id="object-radius" type="number" min="0" step="0.1" value="0">')}${field("Minimum original seed neighbors", '<input id="object-neighbors" type="number" min="1" value="5">')}</div>${button("Export reviewed object", "finish-extraction", "primary", "", S.busy || review.views.some((v) => v.status === "pending"))}<div class="soft-note">Expansion is a single pass around original measured seed points. It does not fill holes or create new geometry.</div>` : '<div class="empty-state">Generate masks to review their overlays here. Each view can be accepted, skipped, or corrected with a box.</div>'}</section></div>`;
+  )}</select></details>${result ? `<div class="soft-note">Object export: ${esc(result.status)}<br>Points are an exact subset of the selected source scene.</div><div class="actions mt">${downloads(result)}${result.cloud ? button("Export object to robot", "export-object", "secondary small", `data-id="${result.id}"`, S.busy || !ws().robot_current) : ""}</div>${list("object_exports").find((e) => e.extraction_id === result.id) ? downloads(list("object_exports").find((e) => e.extraction_id === result.id)) : ""}${result.viewer ? `<iframe class="scene-viewer" src="${artifact(result.viewer)}" title="Extracted object" sandbox="allow-scripts allow-downloads"></iframe>` : ""}` : ""}</section><section class="panel"><h2>Review every source view</h2>${view ? `<p class="muted mt mb">${esc(review.spec.name)} · ${view.mask_pixels.toLocaleString()} mask pixels</p><div class="mask-thumbs">${review.views.map((v) => `<button class="${v.index === S.maskIndex ? "active" : ""}" data-action="mask-view" data-index="${v.index}">${esc(v.camera)} ${v.status === "pending" ? "" : v.status === "accepted" ? "✓" : "—"}</button>`).join("")}</div><div class="image-stage"><canvas id="selection-canvas" width="${(view.rgb_size || [640, 480])[0]}" height="${(view.rgb_size || [640, 480])[1]}" data-native-width="${(view.rgb_size || [640, 480])[0]}" data-native-height="${(view.rgb_size || [640, 480])[1]}" data-image="${artifact(view.overlay)}?v=${Date.now()}" aria-label="Draw corrected object box"></canvas></div><p class="muted mt">Masks are accepted automatically. Skip or drag a box only when this view is wrong.</p><div class="actions mt">${button("Accept mask", "accept-mask", "primary", "", S.busy)}${button("Skip this view", "skip-mask", "secondary", "", S.busy)}</div><div class="form-grid">${field("Optional expansion radius (cm)", '<input id="object-radius" type="number" min="0" step="0.1" value="0">')}${field("Minimum original seed neighbors", '<input id="object-neighbors" type="number" min="1" value="5">')}</div>${button("Export reviewed object", "finish-extraction", "primary", "", S.busy || review.views.some((v) => v.status === "pending"))}<div class="soft-note">Expansion is a single pass around original measured seed points. It does not fill holes or create new geometry.</div>` : '<div class="empty-state">Generate masks to review their overlays here. Masks are accepted automatically; Skip and box correction stay available as overrides.</div>'}</section></div>`;
 }
 
 function modal(title, body, submitText, onSubmit) {
@@ -922,9 +948,11 @@ function jobTitle(job) {
     {
       capture: "Capturing camera",
       "robot-capture": "Capturing robot target",
+      "robot-auto-run": "Auto-running 10-point calibration",
       "robot-measure": "Measuring target disk",
       "robot-fit": "Fitting robot frame",
       "camera-balls-capture": "Capturing ball calibration and suggesting boxes",
+      "camera-balls-capture-all": "Capturing & processing all connected Kinects",
       "camera-balls-fit": "Fitting camera poses from all ball rounds",
       "camera-balls-suggest": "Suggesting calibration ball boxes",
       observe: "Validating grid observations",
@@ -1330,8 +1358,237 @@ async function captureFor(purpose) {
     pairs: S.data.demo ? 3 : 12,
   });
 }
+const cameraName = (id) => camera(id)?.name || String(id);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function autoCaptureFailed(id, scene) {
+  const error = autoCapture.error;
+  return error && error.camera === id && !scene.captures[id] ? error : null;
+}
+function autoCaptureControls(locked) {
+  const checkbox = `<label class="check-field"><input type="checkbox" id="auto-save-scene" ${autoSaveScene ? "checked" : ""} ${autoCapture.running ? "disabled" : ""}><span>Auto-save raw scene when done</span></label>`;
+  return `<div class="actions mt auto-capture-controls">${button("Capture all views", "capture-all-views", "primary", "", locked || autoCapture.running)}${checkbox}${autoCapture.running ? button(autoCapture.cancel ? "Stopping…" : "Stop", "stop-auto-capture", "danger", "", autoCapture.cancel) : ""}</div>`;
+}
+function autoCaptureNotice(scene) {
+  const a = autoCapture;
+  if (a.running) {
+    const status = a.cancel
+      ? `Stopping after ${esc(cameraName(a.current))} finishes…`
+      : `Auto-capturing ${esc(cameraName(a.current))} (${a.index} / ${a.total})…`;
+    const progress = a.recaptureAll
+      ? `All ${a.total} views were already captured, so this run re-captures every view.`
+      : `${Object.keys(scene.captures).length} / ${scene.camera_ids.length} views captured.`;
+    return `<div class="notice ${a.cancel ? "" : "info"}" role="status" id="auto-capture-status">${status} ${progress} Keep the scene and USB connections unchanged.</div>`;
+  }
+  const failed = a.error && !scene.captures[a.error.camera] ? a.error : null;
+  if (failed)
+    return `<div class="notice error" role="alert" id="auto-capture-status">${esc(failed.message)}</div>`;
+  return a.message
+    ? `<div class="notice info" role="status" id="auto-capture-status">${esc(a.message)}</div>`
+    : "";
+}
+function sceneCaptureBlocker(id) {
+  const c = camera(id),
+    name = cameraName(id);
+  if (!c?.sensor_id)
+    return `${name} has no assigned sensor — choose its connected Kinect first.`;
+  if (!connected(id))
+    return `${name}: assigned Kinect ${c.sensor_id} is not USB connected.`;
+  return "";
+}
+async function submitSceneCaptureJob(cameraId) {
+  const payload = {
+    action: "capture",
+    camera_id: cameraId,
+    purpose: "scene",
+    round_id: null,
+    scene_id: S.sceneId,
+    stationary_confirmed: true,
+    pairs: S.data.demo ? 3 : 12,
+  };
+  // The single-slot job queue can report busy for a moment right after a job
+  // turns terminal; retry only that message instead of failing the sequence.
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await api(`/api/workspaces/${S.wid}/jobs`, payload);
+    } catch (error) {
+      if (
+        attempt >= 8 ||
+        !/Finish or cancel the current operation/.test(error.message)
+      )
+        throw error;
+      await pause(250);
+    }
+  }
+}
+async function runSceneCaptureJob(cameraId) {
+  const job = await submitSceneCaptureJob(cameraId);
+  S.jobId = job.id;
+  S.busy = true;
+  showJob(job);
+  try {
+    let current = job;
+    while (
+      !["complete", "failed", "cancelled", "interrupted"].includes(current.status)
+    ) {
+      await pause(500);
+      current = await api("/api/jobs/" + job.id);
+      showJob(current);
+    }
+    if (current.status === "complete" && current.result)
+      S.captureId = current.result.id;
+    return current;
+  } finally {
+    if (S.jobId === job.id) S.jobId = null;
+    S.busy = false;
+    $("#job-panel").hidden = true;
+  }
+}
+function stopAutoCapture() {
+  if (!autoCapture.running) return;
+  autoCapture.cancel = true;
+  toast(
+    "Stopping after the current camera capture finishes. Already captured views are kept.",
+  );
+  render();
+}
+async function captureAllSceneViews() {
+  if (autoCapture.running) return;
+  if (S.busy) throw Error("Wait for the current operation to finish.");
+  const scene = currentScene();
+  if (!scene) return;
+  S.sceneId = scene.id;
+  if (scene.status === "complete")
+    throw Error("This scene is already saved. Start a new scene to capture it again.");
+  if (scene.application_run_id !== S.data.run_id)
+    throw Error(
+      "The application restarted after these captures began. Use “Capture this view” once to confirm the scene and mountings are unchanged, then run Capture all views.",
+    );
+  const ids = scene.camera_ids.slice();
+  if (!ids.length) throw Error("This scene has no camera views to capture.");
+  const missing = ids.filter((id) => !scene.captures[id]);
+  const targets = missing.length ? missing : ids.slice(); // all captured → re-capture all
+  await scan().catch(() => {});
+  const blocked = targets.map((id) => sceneCaptureBlocker(id)).filter(Boolean);
+  if (blocked.length)
+    throw Error(
+      `Cannot capture all views: ${blocked.join(" ")} Connect each Kinect or assign its sensor, then try again.`,
+    );
+  Object.assign(autoCapture, {
+    running: true,
+    cancel: false,
+    recaptureAll: !missing.length,
+    queue: targets,
+    index: 0,
+    total: targets.length,
+    current: null,
+    error: null,
+    message: "",
+  });
+  renderShell();
+  render();
+  let failure = null,
+    stopped = false,
+    saveAfter = false;
+  try {
+    for (let i = 0; i < targets.length; i += 1) {
+      const id = targets[i];
+      if (autoCapture.cancel) {
+        stopped = true;
+        break;
+      }
+      autoCapture.index = i + 1;
+      autoCapture.current = id;
+      S.camera = id;
+      S.captureId = null;
+      remember();
+      render();
+      let job;
+      try {
+        job = await runSceneCaptureJob(id);
+      } catch (error) {
+        failure = {
+          camera: id,
+          message: `Auto-capture stopped: ${cameraName(id)} capture failed — ${error.message}`,
+        };
+        break;
+      }
+      await refresh();
+      if (job.status !== "complete") {
+        failure = {
+          camera: id,
+          message: `Auto-capture stopped: ${cameraName(id)} capture ${
+            job.status === "cancelled" ? "was cancelled" : "failed"
+          } — ${job.error || job.status}`,
+        };
+        break;
+      }
+      if (autoCapture.cancel) {
+        stopped = true;
+        break;
+      }
+      if (i < targets.length - 1) await pause(AUTO_CAPTURE_SETTLE_MS);
+    }
+    if (!failure && !stopped) {
+      const current = currentScene();
+      if (current && current.camera_ids.every((id) => current.captures[id])) {
+        if (autoSaveScene) saveAfter = true;
+        else
+          autoCapture.message = `All ${current.camera_ids.length} views captured. Review them, then click “Save raw scene”.`;
+      } else {
+        failure = {
+          camera: current?.camera_ids.find((id) => !current.captures[id]) || null,
+          message:
+            "Auto-capture finished but at least one view is still missing. Check the camera list and retry.",
+        };
+      }
+    }
+  } finally {
+    autoCapture.running = false;
+    autoCapture.current = null;
+    if (failure) {
+      autoCapture.error = failure;
+      autoCapture.message = "";
+      toast(failure.message, true);
+    } else if (stopped) {
+      autoCapture.error = null;
+      const current = currentScene(),
+        total = current ? current.camera_ids.length : autoCapture.total,
+        count = current ? Object.keys(current.captures).length : 0;
+      autoCapture.message = `Stopped after ${cameraName(
+        autoCapture.queue[Math.max(0, autoCapture.index - 1)],
+      )}. ${count} / ${total} views captured; already captured views were kept.`;
+    } else if (saveAfter) {
+      autoCapture.error = null;
+      const count = currentScene()?.camera_ids.length || autoCapture.total;
+      autoCapture.message = `All ${count} views captured. Saving raw scene…`;
+    }
+    renderShell();
+    render();
+  }
+  if (failure || stopped) {
+    await refresh().catch(() => {});
+    return;
+  }
+  if (saveAfter) {
+    S.view = "scene";
+    await startJob("finish-scene", { scene_id: S.sceneId });
+    return;
+  }
+  await refresh().catch(() => {});
+}
 async function handle(name, element) {
   if (selectionBusy && ['undo','skip','reset-points','demo-labels','observe-grid'].includes(name)) return;
+  if (
+    autoCapture.running &&
+    !["stop-auto-capture", "job-details", "cancel-job", "close-dialog", "check-usb"].includes(name)
+  ) {
+    toast(
+      autoCapture.cancel
+        ? "Stopping after the current camera capture finishes."
+        : "Auto-capture is running. Wait for it to finish or use Stop.",
+    );
+    return;
+  }
   const id = element.dataset.id,
     c = element.dataset.camera;
   if (name === "nav") {
@@ -1343,6 +1600,29 @@ async function handle(name, element) {
   }
   if (name === "new-workspace") {
     newWorkspace();
+    return;
+  }
+  if (name === "delete-workspace") {
+    const w = ws();
+    modal(
+      `Delete workspace "${esc(w.name)}"?`,
+      `<p class="muted">This deletes all saved captures, calibrations, and scenes for this workspace.</p>`,
+      "Delete",
+      async () => {
+        const result = await api(`/api/workspaces/${S.wid}/delete`, {}, { keepalive: true });
+        const next = result.next_workspace_id || null;
+        if (next) {
+          restore(next);
+        } else {
+          S.wid = null;
+          localStorage.removeItem("kinect-workspace");
+        }
+        S.view = "overview";
+        await refresh();
+        await scan();
+        toast("Workspace deleted.");
+      },
+    );
     return;
   }
   if (name === "close-dialog") {
@@ -1457,7 +1737,40 @@ async function handle(name, element) {
     return;
   }
   if (name === "capture-scene") {
+    autoCapture.error = null;
+    autoCapture.message = "";
     await captureFor("scene");
+    return;
+  }
+  if (name === "capture-all-views") {
+    await captureAllSceneViews();
+    return;
+  }
+  if (name === "stop-auto-capture") {
+    stopAutoCapture();
+    return;
+  }
+  if (name === "delete-capture" || name === "switch-capture-camera") {
+    await action("discard-capture", {
+      camera_id: c,
+      round_id: element.dataset.roundId || null,
+      scene_id: element.dataset.sceneId || null,
+      unbind_sensor: name === "switch-capture-camera",
+    });
+    S.captureId = null;
+    S.points = [];
+    if (name === "switch-capture-camera") await scan();
+    await refresh();
+    return;
+  }
+  if (name === "unbind-sensor") {
+    await action("assign-sensor", {
+      camera_id: c,
+      sensor_id: null,
+      replace: true,
+    });
+    await scan();
+    await refresh();
     return;
   }
   if (name === "next-grid-camera") {
@@ -1746,11 +2059,12 @@ async function handle(name, element) {
     return;
   }
   if (name === "prepare-masks") {
+    const prompt = $("#object-prompt").value.trim();
+    const catalogItem = S.data.objects.find((o) => o.id === prompt);
     await startJob("prepare-masks", {
       scene_id: $("#object-scene").value,
-      object_id: $("#object-id").value,
-      device: $("#object-device").value,
-      allow_download: $("#object-download").checked,
+      object_id: catalogItem ? catalogItem.id : undefined,
+      prompt: catalogItem ? undefined : prompt,
     });
     return;
   }
@@ -1821,6 +2135,7 @@ document.addEventListener("change", async (e) => {
       return;
     }
     if (e.target.id === "auto-grid") { S.autoGrid=e.target.checked; remember(); return; }
+    if (e.target.id === "auto-save-scene") { autoSaveScene = e.target.checked; return; }
     if (e.target.id === "shared-handedness") {
       await action("shared-handedness", {handedness: e.target.checked ? "left" : "right"});
       await refresh();
@@ -1828,6 +2143,7 @@ document.addEventListener("change", async (e) => {
       return;
     }
     if (e.target.matches("select[data-sensor-camera]")) {
+      if (autoCapture.running) return;
       const id = e.target.dataset.sensorCamera;
       if (!e.target.value) return;
       await action("assign-sensor", {
@@ -1851,7 +2167,7 @@ document.addEventListener("change", async (e) => {
       );
     }
     if (e.target.id === "workspace-select") {
-      if (S.busy) throw Error("Wait for the current operation to finish.");
+      if (S.busy || autoCapture.running) throw Error("Wait for the current operation to finish.");
       try {
         await overlayEditor?.flush();
       } catch (error) {
@@ -1881,8 +2197,11 @@ document.addEventListener("change", async (e) => {
       });
     }
     if (e.target.id === "scene-select") {
+      if (autoCapture.running) return;
       S.sceneId = e.target.value;
       S.resultKind = "scene";
+      autoCapture.error = null;
+      autoCapture.message = "";
       render();
     }
     if (e.target.id === "review-select") {
