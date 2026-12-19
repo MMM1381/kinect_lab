@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
+import shutil
+import sqlite3
 import numpy as np
 
 from . import cli
@@ -233,6 +235,108 @@ class Lab:
             if camera['status']!='moved':
                 camera.update(status='moved',mount_id=identifier(),confirmed_run_id=None)
             return tx.put('workspace',workspace,replace=True)
+
+    def delete_workspace(self, workspace_id):
+        return self.store.delete_workspace(workspace_id)
+
+    def discard_capture(self, workspace_id, camera_id, round_id=None, scene_id=None, unbind_sensor=False):
+        """Remove a captured image for a camera slot so it can be retaken.
+
+        Supports active grid/setup/verify/recalibrate rounds (round_id +
+        camera_id) and in-progress scenes (scene_id + camera_id). When the
+        capture is not referenced by any other saved calibration or scene, its
+        record and on-disk files are removed. Pass unbind_sensor=True to clear
+        the slot's sensor assignment.
+        """
+        workspace = self.workspace(workspace_id)
+        camera_id = str(camera_id)
+        if camera_id not in workspace["cameras"]:
+            raise ValueError("Camera slot not found")
+
+        capture_id = None
+        if round_id:
+            value = self.owned("round", round_id, workspace_id)
+            if value["status"] != "open":
+                raise ValueError("This grid operation is closed")
+            if camera_id not in value["camera_ids"]:
+                raise ValueError("Camera is not in this round")
+            observation_id = value.get("observations", {}).get(camera_id)
+        elif scene_id:
+            scene = self.owned("scene", scene_id, workspace_id)
+            if scene["status"] not in ("collecting", "failed"):
+                raise ValueError("Only collecting scenes can discard captures")
+            if camera_id not in scene["camera_ids"]:
+                raise ValueError("Camera is not in this scene")
+            capture_id = scene["captures"].get(camera_id)
+            observation_id = None
+        else:
+            raise ValueError("Provide round_id or scene_id")
+
+        if capture_id is None:
+            # For rounds, find the capture linked to this camera
+            if round_id:
+                for item in self.store.list("capture", workspace_id):
+                    if item.get("camera_id") == camera_id and item.get("round_id") == round_id:
+                        capture_id = item["id"]
+                        break
+            if capture_id is None:
+                raise ValueError("No capture for this camera slot")
+
+        capture = self.owned("capture", capture_id, workspace_id)
+
+        # Determine whether this capture is referenced elsewhere before deleting files.
+        referenced = False
+        for item in self.store.list("capture", workspace_id):
+            if item["id"] == capture_id:
+                continue
+            if item.get("round_id") == capture.get("round_id") or item.get("scene_id") == capture.get("scene_id"):
+                referenced = True
+                break
+        for item in self.store.list("scene", workspace_id):
+            if capture_id in item.get("captures", {}).values():
+                referenced = True
+                break
+        for item in self.store.list("robot_calibration", workspace_id):
+            for sample in item.get("samples", {}).values():
+                for burst in sample.get("burst", []):
+                    if burst.get("path") and capture_id in burst["path"]:
+                        referenced = True
+                        break
+                if referenced:
+                    break
+            if referenced:
+                break
+
+        with self.store.transaction() as tx:
+            # Remove from round observations or scene captures.
+            if round_id:
+                value = tx.get("round", round_id)
+                if value.get("observations", {}).get(camera_id):
+                    obs_id = value["observations"].pop(camera_id)
+                    try:
+                        tx.connection.execute("DELETE FROM records WHERE kind='observation' AND id=?", (obs_id,))
+                    except sqlite3.Error:
+                        pass
+                tx.put("round", value, replace=True)
+            else:
+                scene = tx.get("scene", scene_id)
+                scene["captures"].pop(camera_id, None)
+                tx.put("scene", scene, replace=True)
+
+            # Delete the capture record and its on-disk directory if unreferenced.
+            tx.connection.execute("DELETE FROM records WHERE kind='capture' AND id=?", (capture_id,))
+            if not referenced:
+                directory = (self.store.root / capture["frame"]).resolve().parent
+                if directory.is_relative_to(self.store.root) and directory.is_dir():
+                    shutil.rmtree(directory, ignore_errors=True)
+
+            # Optionally unbind the sensor from this slot.
+            if unbind_sensor:
+                camera = workspace["cameras"][camera_id]
+                camera.update(sensor_id=None, last_capture_id=None)
+                tx.put("workspace", workspace, replace=True)
+
+        return dict(discarded=capture_id, camera_id=camera_id)
 
     def reset_shared_frame(self, workspace_id):
         with self.store.transaction() as tx:

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 from uuid import uuid4
 
@@ -99,3 +100,22 @@ class LabStore:
 
     def relative(self, path):
         return str(Path(path).resolve().relative_to(self.root))
+
+    def delete_workspace(self, workspace_id):
+        """Delete every record for a workspace and its on-disk directory."""
+        import shutil
+
+        self.get("workspace", workspace_id)  # raises if unknown
+        workspaces_root = (self.root / "workspaces").resolve()
+        directory = (workspaces_root / workspace_id).resolve()
+        if directory == workspaces_root or not directory.is_relative_to(workspaces_root):
+            raise ValueError("Refusing to delete a workspace outside the workspaces root")
+        with self.transaction() as records:
+            records.connection.execute(
+                "DELETE FROM records WHERE workspace_id=? OR (kind='workspace' AND id=?)",
+                (workspace_id, workspace_id),
+            )
+        if directory.exists():
+            shutil.rmtree(directory)
+        return [w["id"] for w in self.list("workspace")]
+

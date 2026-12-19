@@ -2,6 +2,9 @@
 from io import BytesIO
 import json
 import struct
+import time
+import urllib.error
+import urllib.request
 import numpy as np
 
 from .acquisition import Progress
@@ -12,23 +15,63 @@ from .shared_calibration import transform
 from .robot_coordinates import cloud_robot_transform, fit_robot_coordinates
 from .robot_target import target_candidates, measure_target, solve_robot_points
 
+# Preset auto-calibration waypoints in robot-frame millimeters, exact order.
+ROBOT_WAYPOINTS_MM = [
+    (-10, -10, -400),
+    (10, 10, -450),
+    (-150, 0, -500),
+    (0, -150, -500),
+    (0, 150, -500),
+    (150, 0, -500),
+    (150, 150, -400),
+    (-150, -150, -400),
+    (-150, 150, -400),
+    (150, -150, -400),
+]
+
+DELTA_URL_DEFAULT = 'http://127.0.0.1:8000'
+
+
+def delta_request(url, method, path, body=None, timeout=30):
+    """Small stdlib HTTP proxy for the Delta panel REST API (no CORS)."""
+    payload = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(
+        str(url).rstrip('/') + path, data=payload, method=method,
+        headers={'Content-Type': 'application/json'},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode(errors='replace')
+        try:
+            detail = json.loads(detail)
+            detail = detail.get('error', detail)
+            if isinstance(detail, dict):
+                detail = detail.get('message', detail)
+        except ValueError:
+            pass
+        raise ValueError(f'Delta panel error {error.code}: {detail}')
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise ValueError(f'Delta panel unreachable at {url}: {error}')
+
 
 class RobotService:
     def __init__(self, lab):
         self.lab=lab
         self.store=lab.store
 
-    def start(self, workspace_id, camera_id, offset_cm):
-        if isinstance(offset_cm,bool) or not isinstance(offset_cm,(int,float)) or not np.isfinite(offset_cm) or not .1<=offset_cm<=100:
-            raise ValueError('Enter the circle-center distance in centimeters, between 0.1 and 100')
+    def start(self, workspace_id, camera_id, offset_mm):
+        if isinstance(offset_mm,bool) or not isinstance(offset_mm,(int,float)) or not np.isfinite(offset_mm) or not 1<=offset_mm<=1000:
+            raise ValueError('Enter the circle-center distance in millimeters, between 1 and 1000')
         workspace=self.lab.workspace(workspace_id)
         profile=self.lab.profile(workspace,str(camera_id),strict=True)
         value=record(workspace_id,method='robot_target_rigid_v1',reference_camera_id=str(camera_id),
                      reference_pose_id=profile['pose_id'],calibration_id=profile['id'],
-                     shared_frame_id=workspace['shared_frame']['id'],offset_cm=float(offset_cm),
-                     offset_robot_m=[0.,0.,-float(offset_cm)/100],application_run_id=self.lab.run_id,
+                     shared_frame_id=workspace['shared_frame']['id'],offset_mm=float(offset_mm),
+                     offset_robot_m=[0.,0.,-float(offset_mm)/1000],application_run_id=self.lab.run_id,
                      robot_anchor_epoch=identifier(),samples={},pending=None,appearance=None,radius_mm=None,
-                     status='collecting',fit=None,report=None,synthetic=workspace['synthetic'])
+                     status='collecting',fit=None,report=None,auto=None,synthetic=workspace['synthetic'])
         with self.store.transaction() as tx:
             current=tx.get('workspace',workspace_id)
             current.update(robot_reference_camera_id=str(camera_id),robot_calibration_session_id=value['id'],
@@ -69,7 +112,7 @@ class RobotService:
                 tx.put('workspace',workspace,replace=True)
         return self.store.save('robot_calibration',value,replace=True)
 
-    def capture(self, workspace_id, session_id, point_index, small_xyz_cm, progress=None):
+    def capture(self, workspace_id, session_id, point_index, small_xyz_mm, progress=None):
         progress=progress or Progress()
         value=self.session(workspace_id,session_id)
         if value['status']=='complete':
@@ -78,9 +121,9 @@ class RobotService:
             raise ValueError('Choose a target position from 1 to 10')
         if point_index!=1 and value['appearance'] is None:
             raise ValueError('Capture and mark the first disk before moving to the next position')
-        robot=finite_vector(small_xyz_cm)/100
-        if np.max(np.abs(robot))>100:
-            raise ValueError('Check that the entered tool coordinates are in centimeters')
+        robot=finite_vector(small_xyz_mm)/1000
+        if np.max(np.abs(robot))>1:
+            raise ValueError('Check that the entered tool coordinates are in millimeters')
         if self.lab.acquisition.synthetic:
             self.lab.acquisition.robot_target_robot_m=(robot+value['offset_robot_m']).tolist()
         captured=self.lab.capture(workspace_id,value['reference_camera_id'],'robot_target',pairs=12,progress=progress)
@@ -88,7 +131,7 @@ class RobotService:
         paths=sorted(self.store.artifact(captured['frame']).parent.parent.glob('pair_*/frame.npz'))
         evidence=[dict(path=self.store.relative(path),sha256=digest(path)) for path in paths]
         value=self.session(workspace_id,session_id)
-        value['pending']=dict(point_index=point_index,capture_id=captured['id'],small_xyz_cm=(robot*100).tolist(),
+        value['pending']=dict(point_index=point_index,capture_id=captured['id'],small_xyz_mm=(robot*1000).tolist(),
                               robot_target_m=(robot+value['offset_robot_m']).tolist(),burst=evidence,
                               measurement=None,error=None)
         value.update(fit=None,report=None,status='collecting')
@@ -229,6 +272,109 @@ class RobotService:
         value=self.session(workspace_id,session_id)
         value['pending']=None
         return self.store.save('robot_calibration',value,replace=True)
+
+    def _delta_move_and_wait(self, delta_url, xyz_mm, duration_s, progress):
+        """Submit the panel's 'Delta only' move and poll until it finishes."""
+        result = delta_request(delta_url, 'POST', '/v1/motions/delta', dict(
+            kind='delta', position_mm=dict(x=xyz_mm[0], y=xyz_mm[1], z=xyz_mm[2]),
+            duration_s=duration_s,
+        ))
+        operation = result.get('id')
+        if not operation:
+            raise ValueError('Delta move was submitted without an operation id')
+        deadline = time.monotonic() + 600
+        while True:
+            progress.check()
+            if time.monotonic() > deadline:
+                raise ValueError(f'Delta operation {operation} is still active; check the Delta panel')
+            state = delta_request(delta_url, 'GET', f'/v1/operations/{operation}')
+            status = state.get('status')
+            if status == 'completed':
+                return state
+            if status in ('failed', 'cancelled'):
+                error = state.get('error') or {}
+                message = error.get('message', error) if isinstance(error, dict) else error
+                raise ValueError(f'Delta operation {operation} {status}: {message}')
+            time.sleep(0.5)
+
+    def run_auto(self, workspace_id, session_id, delta_url=DELTA_URL_DEFAULT, duration_s=6.0, settle_s=1.5, progress=None):
+        """One-click ten-position calibration: move Delta to each preset waypoint,
+        settle, capture/measure, and continue; pause for manual marking on failure."""
+        progress = progress or Progress()
+        value = self.session(workspace_id, session_id)
+        if value['status'] == 'complete':
+            raise ValueError('This calibration already has its ten positions')
+        if value.get('pending'):
+            if value['pending'].get('measurement'):
+                self.accept(workspace_id, session_id)
+            else:
+                raise ValueError('Mark the disk for the captured position, then resume the auto run')
+        if not isinstance(delta_url, str) or not delta_url.startswith(('http://', 'https://')):
+            raise ValueError('Enter the Delta panel URL, such as http://127.0.0.1:8000')
+        for number in (float(duration_s), float(settle_s)):
+            if not np.isfinite(number) or number <= 0:
+                raise ValueError('Duration and settle time must be positive')
+
+        def phase(status, point_index=None, message=None):
+            current = self.session(workspace_id, session_id)
+            current['auto'] = dict(status=status, point_index=point_index, message=message,
+                                   waypoint_mm=list(ROBOT_WAYPOINTS_MM[point_index - 1]) if point_index else None)
+            return self.store.save('robot_calibration', current, replace=True)
+
+        moving = False
+        try:
+            for index in range(1, 11):
+                value = self.session(workspace_id, session_id)
+                if str(index) in value['samples']:
+                    continue
+                x, y, z = ROBOT_WAYPOINTS_MM[index - 1]
+                progress.check()
+                progress.log(f'Position {index}/10: Moving Delta to ({x}, {y}, {z}) mm…')
+                phase('running', index, f'Position {index}/10: Moving Delta to ({x}, {y}, {z}) mm…')
+                moving = True
+                self._delta_move_and_wait(delta_url, [x, y, z], duration_s, progress)
+                moving = False
+                progress.log('Waiting to settle…')
+                deadline = time.monotonic() + settle_s
+                while time.monotonic() < deadline:
+                    progress.check()
+                    time.sleep(0.1)
+                progress.log('Capturing & detecting disk…')
+                self.capture(workspace_id, session_id, index, [x, y, z], progress)
+                value = self.session(workspace_id, session_id)
+                pending = value.get('pending') or {}
+                if pending.get('point_index') != index:
+                    raise ValueError('The captured position does not match the auto waypoint')
+                if pending.get('measurement'):
+                    self.accept(workspace_id, session_id)
+                    progress.log(f'Position {index}/10: disk detected and accepted.')
+                    continue
+                phase('paused', index,
+                      f'Position {index}/10: disk not auto-detected — mark the circle manually, '
+                      'then click Resume auto-calibration.')
+                return value
+            progress.check()
+            progress.log('All ten positions captured. Fitting ten-position transform…')
+            self.fit(workspace_id, session_id, progress)
+            value = self.session(workspace_id, session_id)
+            value['auto'] = dict(status='done', point_index=None, message=None,
+                                 waypoint_mm=None,
+                                 summary='Auto-calibration finished: ten positions captured and the transform fitted.')
+            return self.store.save('robot_calibration', value, replace=True)
+        except BaseException:
+            if moving:
+                try:
+                    delta_request(delta_url, 'POST', '/v1/stop', {})
+                except Exception:
+                    pass
+            try:
+                current = self.session(workspace_id, session_id)
+                current['auto'] = dict(status='stopped', point_index=None, message=None,
+                                       waypoint_mm=None, summary='Auto-calibration stopped.')
+                self.store.save('robot_calibration', current, replace=True)
+            except Exception:
+                pass
+            raise
 
     def scene(self, workspace_id, scene_id, registration_id=None, cloud_sha256=None, fit_id=None):
         registration=(self.lab.saved_robot_registration(workspace_id,fit_id) if fit_id else

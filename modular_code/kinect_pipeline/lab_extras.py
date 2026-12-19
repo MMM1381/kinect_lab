@@ -1,8 +1,9 @@
-"""Browser-friendly monitoring, saved-scene processing, and optional mask review."""
+"""Browser-friendly monitoring, saved-scene processing, and mask review."""
 
 import hashlib
 import json
 from pathlib import Path
+import re
 import numpy as np
 import cv2
 from .lab import record
@@ -20,10 +21,43 @@ def file_hash(path):
 
 
 class Extras:
-    def __init__(self, lab):
+    def __init__(self, lab, segmenter=None):
         self.lab = lab
-        self.model = None
-        self.model_key = None
+        self.segmenter = segmenter
+
+    def spec_for(self, object_id=None, prompt=None):
+        """Catalog entry by ID, or a first-class custom free-text prompt spec."""
+        if prompt is not None:
+            prompt = " ".join(str(prompt).split())
+            if not prompt or len(prompt) > 300:
+                raise ValueError("Describe the object using 1–300 characters")
+            slug = re.sub(r"[^A-Za-z0-9_-]+", "_", prompt.casefold()).strip("_")[:60] or "object"
+            defaults = Catalog(CATALOG).data.get("defaults", {})
+            return dict(
+                id=slug,
+                name=prompt,
+                prompt=prompt,
+                custom=True,
+                expected_instances=1,
+                max_objects=1,
+                box_threshold=0.4,
+                text_threshold=defaults.get("text_threshold", 0.15),
+                sam_mask_threshold=defaults.get("sam_mask_threshold", 0.0),
+                sam_min_iou=defaults.get("sam_min_iou", 0.0),
+            )
+        return Catalog(CATALOG).resolve(object_id)
+
+    def _segment(self, rgb, spec, progress=None, box=None):
+        if self.segmenter is None:
+            raise ValueError("The segmentation model worker is unavailable in this environment")
+        kwargs = dict(dino_variant="large", sam_variant="b")
+        if box is not None:
+            kwargs["boxes"] = [dict(id=1, box=box, origin="manual")]
+        masks, details = self.segmenter.segment(
+            rgb, spec["prompt"], "object", progress, **kwargs
+        )
+        union = masks.any(axis=0) if len(masks) else np.zeros(rgb.shape[:2], bool)
+        return union, [np.asarray(item, bool) for item in masks], details
 
     def reprocess(
         self,
@@ -111,15 +145,6 @@ class Extras:
             value["plot"] = self.lab.store.relative(directory / "stability_plot.png")
         return self.lab.store.save("monitor", value)
 
-    def backend(self, device, allow_download):
-        from .segmentation.models import DinoSam2
-
-        key = (device, bool(allow_download))
-        if self.model_key != key:
-            self.model = DinoSam2(device=device, allow_download=allow_download)
-            self.model_key = key
-        return self.model
-
     def _save_mask(self, review, index, frame, spec, mask, details):
         if mask.shape != frame.rgb.shape[:2] or mask.dtype != bool:
             raise ValueError("Segmentation must return a mask on the source native RGB grid")
@@ -145,13 +170,13 @@ class Extras:
         return self.lab.store.relative(directory / "overlay.png")
 
     def prepare_masks(
-        self, workspace_id, scene_id, object_id, device="cpu", allow_download=False, progress=None
+        self, workspace_id, scene_id, object_id=None, prompt=None, device="cpu", allow_download=False, progress=None
     ):
         progress = progress or Progress()
         scene = self.lab.owned("scene", scene_id, workspace_id)
         if scene["status"] != "complete":
             raise ValueError("Select a completed scene")
-        spec = Catalog(CATALOG).resolve(object_id)
+        spec = self.spec_for(object_id, prompt)
         path, session, _, _, views, _ = read_session(self.lab.store.artifact(scene["session"]))
         review = record(
             workspace_id,
@@ -164,18 +189,19 @@ class Extras:
             views=[],
             status="review",
         )
-        backend = self.backend(device, allow_download)
         for i, view in enumerate(views):
             progress.check()
             progress.log(f'Segmenting {view["entry"]["camera"]}…')
-            mask, instances, details = backend.segment(view["frame"].rgb, spec)
+            mask, instances, details = self._segment(view["frame"].rgb, spec, progress)
             overlay = self._save_mask(review, i, view["frame"], spec, mask, details)
+            # Masks are accepted automatically; Skip / Correct with box remain
+            # available as optional overrides per view.
             review["views"].append(
                 dict(
                     camera=view["entry"]["camera"],
                     index=i,
                     overlay=overlay,
-                    status="pending",
+                    status="accepted",
                     mask_pixels=int(mask.sum()),
                     rgb_size=[view["frame"].rgb.shape[1],view["frame"].rgb.shape[0]],
                 )
@@ -219,16 +245,16 @@ class Extras:
         ):
             raise ValueError("Draw a box inside the original RGB image")
         progress.log("Running prompted segmentation for the corrected box…")
-        mask, instances, details = self.backend(
-            review["device"], review["allow_download"]
-        ).segment_box(views[index]["frame"].rgb, review["spec"], box.tolist())
+        mask, instances, details = self._segment(
+            views[index]["frame"].rgb, review["spec"], progress, box=box.tolist()
+        )
         progress.check()
         review["views"][index].update(
             overlay=self._save_mask(
                 review, index, views[index]["frame"], review["spec"], mask, details
             ),
             mask_pixels=int(mask.sum()),
-            status="pending",
+            status="accepted",
         )
         return self.lab.store.save("mask_review", review, replace=True)
 
@@ -240,7 +266,7 @@ class Extras:
         progress = progress or Progress()
         review = self.lab.owned("mask_review", review_id, workspace_id)
         if not review["views"] or any(v["status"] == "pending" for v in review["views"]):
-            raise ValueError("Accept or skip every view before exporting the object")
+            raise ValueError("Resolve every pending view before exporting the object")
         decisions = iter(review["views"])
 
         def approved(rgb, spec, mask, instances, details, backend):

@@ -1,6 +1,5 @@
 """Local Flask API. Numerical work lives in Lab; requests never prompt in a terminal."""
 
-import importlib.util
 import json
 from io import BytesIO
 from pathlib import Path
@@ -17,6 +16,7 @@ from .jobs import Jobs
 from .lab import Lab, DEFAULT_ROOT
 from .lab_extras import Extras, CATALOG
 from .segmentation.catalog import Catalog
+from .segmentation.service import segmentation_status
 from .shared_calibration import grid_points
 from .processing import default_recipe, validate_recipe, ORDER
 from .processing_service import ProcessingService
@@ -36,8 +36,8 @@ def create_app(data_root=DEFAULT_ROOT, acquisition=None):
     app.config.update(MAX_CONTENT_LENGTH=2 * 1024 * 1024, LAB_TOKEN=secrets.token_urlsafe(32))
     lab = Lab(data_root, acquisition)
     jobs = Jobs(lab.store)
-    extras = Extras(lab)
     processing = ProcessingService(lab)
+    extras = Extras(lab, processing.segmenter)
     robot = RobotService(lab)
     refinement = CameraRefinement(lab, processing.segmenter)
     overlay_masks = processing.overlay_masks
@@ -119,6 +119,7 @@ def create_app(data_root=DEFAULT_ROOT, acquisition=None):
     @app.get("/api/state")
     def state():
         workspaces = lab.store.list("workspace")
+        segmentation = segmentation_status()
         value = dict(
             workspaces=[
                 dict(
@@ -132,9 +133,8 @@ def create_app(data_root=DEFAULT_ROOT, acquisition=None):
             sensor_types=[dict(id=k, **{n:v for n,v in spec.items() if n != "backends"}) for k,spec in SENSORS.items()],
             sensor_geometries=lab.sensor_geometries(),
             busy=jobs.busy(),
-            models_available=all(
-                importlib.util.find_spec(name) for name in ("torch", "transformers", "PIL")
-            ),
+            models_available=segmentation["available"],
+            segmentation=segmentation,
             objects=Catalog(CATALOG).objects,
         )
         workspace_id = request.args.get("workspace")
@@ -445,6 +445,16 @@ def create_app(data_root=DEFAULT_ROOT, acquisition=None):
             201,
         )
 
+    @app.post("/api/workspaces/<workspace_id>/delete")
+    def delete_workspace(workspace_id):
+        idle()
+        remaining = lab.delete_workspace(workspace_id)
+        return dict(
+            workspaces=lab.store.list("workspace"),
+            remaining=remaining,
+            next_workspace_id=remaining[0] if remaining else None,
+        )
+
     @app.post("/api/workspaces/<workspace_id>/action")
     def action(workspace_id):
         data = request.get_json()
@@ -465,6 +475,14 @@ def create_app(data_root=DEFAULT_ROOT, acquisition=None):
                 lab.acquisition.move(str(data["camera_id"]))
                 save_demo()
             return result
+        if name == "discard-capture":
+            return lab.discard_capture(
+                workspace_id,
+                str(data["camera_id"]),
+                data.get("round_id"),
+                data.get("scene_id"),
+                bool(data.get("unbind_sensor")),
+            )
         if name == "reset-frame":
             if data.get("confirmation") != "NEW SHARED FRAME":
                 raise ValueError("Type NEW SHARED FRAME to begin a new calibration epoch")
@@ -647,7 +665,8 @@ def create_app(data_root=DEFAULT_ROOT, acquisition=None):
             return extras.prepare_masks(
                 workspace_id,
                 data["scene_id"],
-                data["object_id"],
+                data.get("object_id"),
+                data.get("prompt"),
                 data.get("device", "cpu"),
                 bool(data.get("allow_download")),
                 progress,
@@ -737,6 +756,7 @@ def create_app(data_root=DEFAULT_ROOT, acquisition=None):
         refinement.session(workspace_id,session_id)
         def run(progress):
             if name=='capture':return refinement.capture(workspace_id,session_id,str(data['camera_id']),data.get('stationary_confirmed'),progress)
+            if name=='capture-all':return refinement.capture_all(workspace_id,session_id,progress)
             if name=='suggest':return refinement.suggest(workspace_id,session_id,data.get('camera_ids'),progress)
             if name=='fit':return refinement.fit(workspace_id,session_id,progress)
             raise ValueError('Unknown camera-refinement operation')
@@ -764,7 +784,7 @@ def create_app(data_root=DEFAULT_ROOT, acquisition=None):
     def robot_start(workspace_id):
         idle()
         data=request.get_json()
-        return robot.start(workspace_id,str(data["camera_id"]),data["offset_cm"]),201
+        return robot.start(workspace_id,str(data["camera_id"]),data["offset_mm"]),201
 
     @app.post("/api/workspaces/<workspace_id>/robot-frame/<session_id>/action")
     def robot_action(workspace_id, session_id):
@@ -786,11 +806,14 @@ def create_app(data_root=DEFAULT_ROOT, acquisition=None):
         robot.session(workspace_id,session_id)
         def run(progress):
             if name=="capture":
-                return robot.capture(workspace_id,session_id,data["point_index"],data["small_xyz_cm"],progress)
+                return robot.capture(workspace_id,session_id,data["point_index"],data["small_xyz_mm"],progress)
             if name=="measure":
                 return robot.measure(workspace_id,session_id,data.get("box"),progress)
             if name=="fit":
                 return robot.fit(workspace_id,session_id,progress)
+            if name=="auto-run":
+                return robot.run_auto(workspace_id,session_id,data.get("delta_url","http://127.0.0.1:8000"),
+                                      data.get("duration_s",6),data.get("settle_s",1.5),progress)
             raise ValueError("Unknown robot calibration operation")
         return jobs.submit(workspace_id,"robot-"+str(name),data,run),202
 

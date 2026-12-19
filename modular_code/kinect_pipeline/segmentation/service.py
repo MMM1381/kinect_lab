@@ -1,9 +1,11 @@
 """Cached native-image inference in a separate, reusable Conda model worker."""
 from hashlib import sha256
+import importlib.util
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,17 +20,116 @@ from .options import validate_models, validate_boxes, SAM_CHECKPOINTS
 
 ROOT = Path(__file__).resolve().parents[3]
 
+PROBE = "import numpy, torch, transformers, PIL"
+
+
+def conda_base():
+    try:
+        result = subprocess.run(
+            ["conda", "info", "--base"], capture_output=True, text=True, timeout=10
+        )
+        base = (result.stdout or "").strip()
+        return Path(base) if result.returncode == 0 and base else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def candidate_pythons():
+    """Python executables that may hold the pytorch segmentation environment."""
+    def python_of(prefix):
+        return Path(prefix) / ("python.exe" if os.name == "nt" else "bin/python")
+
+    candidates = []
+    for key in ("KINECT_LAB_SEG_PYTHON", "KINECT_MODEL_PYTHON"):
+        explicit = os.environ.get(key)
+        if explicit:
+            candidates.append(Path(explicit).expanduser())
+    env = os.environ.get("KINECT_LAB_SEG_ENV")
+    if env:
+        path = Path(env).expanduser()
+        candidates.append(path if path.is_absolute() and path.name.startswith("python") else python_of(path))
+    prefix = os.environ.get("CONDA_PREFIX")
+    if prefix:
+        candidates.append(python_of(Path(prefix).parent / "pytorch"))
+    home = Path.home()
+    candidates += [
+        home / "miniconda3/envs/pytorch/bin/python",
+        home / "anaconda3/envs/pytorch/bin/python",
+    ]
+    base = conda_base()
+    if base:
+        candidates.append(python_of(base / "envs" / "pytorch"))
+    return candidates
+
 
 def model_python():
-    explicit = os.environ.get("KINECT_MODEL_PYTHON")
-    if explicit:
-        path = Path(explicit).expanduser()
-    else:
-        prefix = Path(sys.prefix)
-        path = prefix.parent / "pytorch" / ("python.exe" if os.name == "nt" else "bin/python")
-    if not path.is_file():
-        raise ValueError("Model Python not found. Set KINECT_MODEL_PYTHON to the Python executable in your existing pytorch environment.")
-    return path.resolve()
+    checked = []
+    for path in candidate_pythons():
+        if path.is_file():
+            return path.resolve()
+        checked.append(str(path))
+    raise ValueError(
+        "Model Python not found. Set KINECT_LAB_SEG_PYTHON to the Python "
+        "executable in your existing pytorch environment. Tried: " + ", ".join(checked)
+    )
+
+
+_SEGMENTATION_STATUS = None
+_SEGMENTATION_LOCK = threading.Lock()
+
+
+def _missing_modules(stderr):
+    names = sorted(set(re.findall(r"No module named '([^']+)'", stderr or "")))
+    return names or ["unknown"]
+
+
+def _probe_status():
+    for path in candidate_pythons():
+        if not path.is_file():
+            continue
+        environment = path.parent.parent.name if path.parent.name == "bin" else path.name
+        try:
+            result = subprocess.run(
+                [str(path), "-c", PROBE], capture_output=True, text=True, timeout=90,
+                env=dict(os.environ, PYTHONNOUSERSITE="1"),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return dict(available=True, python=str(path), environment=environment,
+                        missing=[], message=None)
+        missing = _missing_modules(result.stderr)
+        return dict(
+            available=False, python=str(path), environment=environment, missing=missing,
+            message=(
+                f"Segmentation packages are missing in the {environment or str(path)} "
+                f"environment: {', '.join(missing)}. Install requirements-segmentation.txt "
+                "there to generate masks; previously reviewed masks can still be exported."
+            ),
+        )
+    if all(importlib.util.find_spec(name) for name in ("torch", "transformers", "PIL")):
+        return dict(available=True, python=sys.executable, environment=None,
+                    missing=[], message=None)
+    return dict(
+        available=False, python=None, environment=None, missing=[],
+        message=(
+            "Optional segmentation packages are not installed. Core capture and "
+            "calibration are ready. Install requirements-segmentation.txt in the "
+            "pytorch Conda environment (or set KINECT_LAB_SEG_PYTHON) to generate "
+            "masks; previously reviewed masks can still be exported."
+        ),
+    )
+
+
+def segmentation_status():
+    """Cached lightweight import probe against the resolved pytorch Python."""
+    global _SEGMENTATION_STATUS
+    if _SEGMENTATION_STATUS is None:
+        with _SEGMENTATION_LOCK:
+            if _SEGMENTATION_STATUS is None:
+                _SEGMENTATION_STATUS = _probe_status()
+    return _SEGMENTATION_STATUS
+
 
 
 def normalize_prompt(prompt):

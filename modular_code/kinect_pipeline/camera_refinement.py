@@ -214,6 +214,37 @@ class CameraRefinement:
             value['pending']['suggestion_errors'][camera] = str(error)
             return self.write(value)
 
+    def capture_all(self, workspace_id, session_id, progress=None):
+        """One-click capture and tennis-ball detection for every connected Kinect.
+
+        Cameras whose assigned sensors are not connected are reported and left
+        to the existing per-camera capture button.
+        """
+        progress = progress or Progress()
+        value = self.session(workspace_id,session_id); pending = self.collecting(value)
+        workspace = self.lab.workspace(workspace_id)
+        devices = {device['sensor_id'] for device in self.lab.acquisition.devices()}
+        connected, missing = [], []
+        for camera in value['camera_ids']:
+            sensor = workspace['cameras'][camera].get('sensor_id')
+            (connected if sensor and sensor in devices else missing).append(camera)
+        progress.log('Connected Kinects: '+', '.join(connected) if connected else 'none')
+        if missing:
+            progress.log('Missing/disconnected Kinects: '+', '.join(missing)+' — capture them individually later if needed')
+        if not connected:
+            raise ValueError('No connected Kinects for this refinement; connect an assigned sensor first')
+        for camera in connected:
+            progress.check()
+            progress.log(f'Camera {camera}: capturing tennis-ball round…')
+            self.capture(workspace_id,session_id,camera,True,progress)
+        progress.check()
+        # Rerun detection over all captured views to match ball boxes across cameras.
+        self.suggest(workspace_id,session_id,None,progress)
+        value = self.session(workspace_id,session_id)
+        value['pending']['connectivity'] = dict(connected=connected,missing=missing)
+        value = self.write(value)
+        return value
+
     def suggest(self, workspace_id, session_id, cameras=None, progress=None):
         progress = progress or Progress()
         value = self.session(workspace_id,session_id); pending = self.collecting(value)
